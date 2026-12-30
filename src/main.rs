@@ -10,7 +10,7 @@ mod ram_index;
 mod signals;
 mod watcher;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -408,6 +408,19 @@ fn run_watch(arguments: cli::WatchOptions) -> io::Result<()> {
     Ok(())
 }
 
+fn path_is_scoped_to_mount(
+    path: &std::path::Path,
+    current_mount: &std::path::Path,
+    mount_paths: &[PathBuf],
+) -> bool {
+    path.starts_with(current_mount)
+        && !mount_paths.iter().any(|nested_mount| {
+            nested_mount != current_mount
+                && nested_mount.starts_with(current_mount)
+                && path.starts_with(nested_mount)
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn populate_ram_index(
     index: &mut RamIndex,
@@ -419,6 +432,11 @@ fn populate_ram_index(
     mut watch_session: Option<&mut watcher::WatchSession>,
     verbose: bool,
 ) -> io::Result<()> {
+    let mut next_cache_tree_id = 1_u64;
+    let mount_paths: Vec<PathBuf> = selected_mounts
+        .iter()
+        .map(|mount| mount.path.clone())
+        .collect();
     for mount in selected_mounts {
         let fsid = selected_anchors
             .iter()
@@ -444,16 +462,21 @@ fn populate_ram_index(
                     || search_root.starts_with(&subvolume.prefix)
             })
             .collect();
-        let tree_ids: Vec<u64> = relevant_subvolumes
-            .iter()
-            .map(|subvolume| subvolume.tree_id)
-            .collect();
+        let mut cache_tree_ids = HashMap::with_capacity(relevant_subvolumes.len());
+        let mut tree_ids = Vec::with_capacity(relevant_subvolumes.len());
         for subvolume in &relevant_subvolumes {
-            index.add_subvolume(subvolume.tree_id, &subvolume.prefix)?;
+            let cache_tree_id = next_cache_tree_id;
+            next_cache_tree_id = next_cache_tree_id
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("RAM cache subvolume ID space exhausted"))?;
+            cache_tree_ids.insert(subvolume.tree_id, cache_tree_id);
+            tree_ids.push(cache_tree_id);
+            index.add_subvolume(cache_tree_id, &subvolume.prefix)?;
         }
         btrfs::scan_entries_into(
             mount.mount.as_raw_fd(),
             &relevant_subvolumes,
+            &cache_tree_ids,
             needs_directory_marks,
             index,
         )?;
@@ -462,6 +485,7 @@ fn populate_ram_index(
             let directories = index
                 .directory_paths_for_trees(&tree_ids)?
                 .into_iter()
+                .filter(|path| path_is_scoped_to_mount(path, &mount.path, &mount_paths))
                 .filter(|path| !ignored_paths.is_ignored(path))
                 .collect::<Vec<_>>();
             let marked = watch_session
@@ -566,4 +590,58 @@ fn report_watch_error(error: watcher::WatchError) -> io::Result<()> {
     };
     protocol::emit_error(code, &message, true)?;
     Err(io::Error::other(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_mark_prepass_keeps_paths_in_their_mount_scope() {
+        let mount_paths = vec![
+            PathBuf::from("/"),
+            PathBuf::from("/home"),
+            PathBuf::from("/mnt/d"),
+        ];
+        assert!(!path_is_scoped_to_mount(
+            std::path::Path::new("/home"),
+            std::path::Path::new("/"),
+            &mount_paths
+        ));
+        assert!(!path_is_scoped_to_mount(
+            std::path::Path::new("/mnt/d/project"),
+            std::path::Path::new("/"),
+            &mount_paths
+        ));
+        assert!(!path_is_scoped_to_mount(
+            std::path::Path::new("/home/user"),
+            std::path::Path::new("/mnt/d"),
+            &mount_paths
+        ));
+        assert!(path_is_scoped_to_mount(
+            std::path::Path::new("/home"),
+            std::path::Path::new("/home"),
+            &mount_paths
+        ));
+        assert!(path_is_scoped_to_mount(
+            std::path::Path::new("/home/user"),
+            std::path::Path::new("/home"),
+            &mount_paths
+        ));
+        assert!(path_is_scoped_to_mount(
+            std::path::Path::new("/home-old"),
+            std::path::Path::new("/"),
+            &mount_paths
+        ));
+        assert!(!path_is_scoped_to_mount(
+            std::path::Path::new("/home/user"),
+            std::path::Path::new("/"),
+            &mount_paths
+        ));
+        assert!(!path_is_scoped_to_mount(
+            std::path::Path::new("/home-old"),
+            std::path::Path::new("/home"),
+            &mount_paths
+        ));
+    }
 }

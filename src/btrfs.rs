@@ -221,10 +221,15 @@ pub trait EntrySink {
 pub fn scan_entries_into<S: EntrySink>(
     mount_fd: RawFd,
     subvolumes: &[Subvolume],
+    cache_tree_ids: &HashMap<u64, u64>,
     scan_directory_types: bool,
     sink: &mut S,
 ) -> io::Result<()> {
     for subvolume in subvolumes {
+        let cache_tree_id = cache_tree_ids
+            .get(&subvolume.tree_id)
+            .copied()
+            .ok_or_else(|| invalid_data("missing cache identity for Btrfs subvolume"))?;
         let mut directory_inodes = Vec::new();
         if scan_directory_types {
             scan_tree(
@@ -267,7 +272,7 @@ pub fn scan_entries_into<S: EntrySink>(
             |header, data| {
                 visit_inode_refs(header, data, |inode, parent, name| {
                     sink.add_entry(
-                        subvolume.tree_id,
+                        cache_tree_id,
                         inode,
                         parent,
                         name,
