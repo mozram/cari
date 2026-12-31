@@ -61,9 +61,11 @@ paths and closes the connection. For example:
 printf '25\t.pdf\n' | socat -t 2 - UNIX-CONNECT:/run/cari/search.sock
 ```
 
-The D-Bus API exposes `Match(s)`, `Actions()`, and `Run(ss)`. KRunner waits up
-to 150 ms for the socket. If `cari watch` is unavailable or the request times
-out, it displays a status match instead of stalling.
+The D-Bus API exposes `Match(s)`, `Actions()`, and `Run(ss)`. KRunner uses a
+400 ms socket timeout. A completed search with no results adds no match.
+If the socket is missing or refuses the connection, KRunner shows that
+`cari watch` is not running. Timeouts and other query failures show separate
+status messages.
 
 The socket path defaults to `/run/cari/search.sock`. Set `CARI_SOCKET` for
 `cari watch` and export it to the user D-Bus activation environment if using a

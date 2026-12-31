@@ -37,6 +37,13 @@ struct ParentSlot {
     reserved: [u8; 3],
 }
 
+#[derive(Clone, Copy)]
+enum ComponentMatch {
+    Unknown,
+    No,
+    Yes,
+}
+
 struct SubvolumePrefix {
     tree_id: u64,
     path: PathBuf,
@@ -433,6 +440,8 @@ impl RamIndex {
             .collect();
         let mut matches = Vec::with_capacity(limit);
         let mut path_scratch = Vec::new();
+        let mut component_matches = vec![ComponentMatch::Unknown; self.entries.len()];
+        let mut chain_scratch = Vec::new();
         for index in 0..self.entries.len() {
             let entry = self.entries[index];
             if entry.deleted {
@@ -440,7 +449,12 @@ impl RamIndex {
             }
             if !query_has_separator
                 && !prefix_matches.contains(&entry.subvol_id)
-                && !self.path_components_contain(index, &query)?
+                && !self.path_components_contain(
+                    index,
+                    &query,
+                    &mut component_matches,
+                    &mut chain_scratch,
+                )?
             {
                 continue;
             }
@@ -467,25 +481,52 @@ impl RamIndex {
         Ok(matches)
     }
 
-    fn path_components_contain(&self, index: usize, query: &str) -> io::Result<bool> {
+    /// Memoized per entry so a query costs O(entries) instead of
+    /// O(entries * depth); misses otherwise rescan shared ancestors repeatedly.
+    fn path_components_contain(
+        &self,
+        index: usize,
+        query: &str,
+        memo: &mut [ComponentMatch],
+        chain: &mut Vec<usize>,
+    ) -> io::Result<bool> {
         let tree_id = self.entries[index].subvol_id;
+        chain.clear();
         let mut current = index;
-        loop {
+        let found = loop {
+            match memo[current] {
+                ComponentMatch::Yes => break true,
+                ComponentMatch::No => break false,
+                ComponentMatch::Unknown => {}
+            }
+            if chain.len() > self.entries.len() {
+                return Err(invalid_data("RAM cache parent chain contains a cycle"));
+            }
+            chain.push(current);
             let entry = self.entries[current];
             if entry.deleted {
-                return Ok(false);
+                break false;
             }
             if self.name_contains(current, query)? {
-                return Ok(true);
+                break true;
             }
             if entry.parent_inode == ROOT_INODE {
-                return Ok(false);
+                break false;
             }
             let Some(parent) = self.find_inode(tree_id, entry.parent_inode) else {
-                return Ok(false);
+                break false;
             };
             current = parent;
+        };
+        let state = if found {
+            ComponentMatch::Yes
+        } else {
+            ComponentMatch::No
+        };
+        for &visited in chain.iter() {
+            memo[visited] = state;
         }
+        Ok(found)
     }
 
     fn name_contains(&self, index: usize, query: &str) -> io::Result<bool> {

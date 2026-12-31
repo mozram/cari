@@ -30,7 +30,9 @@
 #define MAX_RESPONSE_BYTES (1024U * 1024U)
 #define MAX_PATH_BYTES (64U * 1024U)
 #define MAX_QUERY_BYTES 4096U
-#define SOCKET_TIMEOUT_MS 150
+#define SOCKET_TIMEOUT_MS 400
+#define OFFLINE_MATCH_ID "cari-service-offline"
+#define QUERY_ERROR_MATCH_ID "cari-query-error"
 
 typedef struct {
     char **items;
@@ -273,9 +275,10 @@ static int parse_response(char *buffer, size_t length, PathList *paths)
     return 0;
 }
 
-static int query_socket(const char *socket_path, const char *query, PathList *paths)
+static int query_socket(const char *socket_path, const char *query, PathList *paths, bool *offline)
 {
     memset(paths, 0, sizeof(*paths));
+    *offline = false;
     const size_t query_length = strlen(query);
     if (query_length > MAX_QUERY_BYTES - 4
         || strpbrk(query, "\r\n") != NULL)
@@ -294,8 +297,10 @@ static int query_socket(const char *socket_path, const char *query, PathList *pa
 
     const int fd = connect_socket(socket_path);
     if (fd < 0) {
+        const int error = errno;
         free(request);
-        return -errno;
+        *offline = error == ENOENT || error == ECONNREFUSED;
+        return -error;
     }
     int result = send_all(fd, request, (size_t)request_length);
     free(request);
@@ -532,8 +537,9 @@ static int method_match(sd_bus_message *message, void *userdata, sd_bus_error *r
 
     if (utf8_character_count(query) >= 2) {
         PathList paths = {0};
-        result = query_socket(runner->socket_path, query, &paths);
-        if (result < 0) {
+        bool offline;
+        result = query_socket(runner->socket_path, query, &paths, &offline);
+        if (offline) {
             char subtext[sizeof(runner->socket_path) + 64];
             const int formatted = snprintf(
                 subtext,
@@ -546,13 +552,24 @@ static int method_match(sd_bus_message *message, void *userdata, sd_bus_error *r
             else
                 result = append_match(
                     reply,
-                    "cari-service-offline",
+                    OFFLINE_MATCH_ID,
                     "cari service is not running",
                     "dialog-warning",
                     50,
                     0.1,
                     subtext
                 );
+        } else if (result < 0) {
+            const bool timed_out = result == -EAGAIN || result == -ETIMEDOUT;
+            result = append_match(
+                reply,
+                QUERY_ERROR_MATCH_ID,
+                timed_out ? "cari search timed out" : "cari search failed",
+                "dialog-warning",
+                50,
+                0.1,
+                timed_out ? "Try the search again" : strerror(-result)
+            );
         } else {
             for (size_t index = 0; index < paths.count; index++) {
                 char *basename = path_basename_copy(paths.items[index]);
@@ -786,7 +803,8 @@ static int method_run(sd_bus_message *message, void *userdata, sd_bus_error *ret
     int result = sd_bus_message_read(message, "ss", &match_id, &action_id);
     if (result <= 0)
         return result < 0 ? result : -EINVAL;
-    if (match_id == NULL || strcmp(match_id, "cari-service-offline") == 0)
+    if (match_id == NULL || strcmp(match_id, OFFLINE_MATCH_ID) == 0
+        || strcmp(match_id, QUERY_ERROR_MATCH_ID) == 0)
         return sd_bus_reply_method_return(message, "");
 
     if (action_id != NULL && strcmp(action_id, "copy-path") == 0) {
